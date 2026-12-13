@@ -4,10 +4,10 @@
 // @name:zh-TW	P站畫師個人作品批量下載工具
 // @name:zh-HK	P站畫師個人作品批量下載工具
 // @description	Batch download pixiv user's images in one key.(Based on Aria2)
-// @description:zh-CN	配合Aria2，一键批量下载P站画师的全部作品
-// @description:zh-TW	配合Aria2，一鍵批量下載P站畫師的全部作品
-// @description:zh-HK	配合Aria2，一鍵批量下載P站畫師的全部作品
-// @version		5.22.154
+// @description:zh-CN	配合Aria2，一键批量下载P站画师的全部作品（入口改为右下角悬浮窗）
+// @description:zh-TW	配合Aria2，一鍵批量下載P站畫師的全部作品（入口改為右下角懸浮窗）
+// @description:zh-HK	配合Aria2，一鍵批量下載P站畫師的全部作品（入口改為右下角懸浮窗）
+// @version		5.23.1
 // @author		Mapaler <mapaler@163.com>
 // @copyright	2016~2024+, Mapaler <mapaler@163.com>
 // @license		GNU General Public License v3.0 or later
@@ -50,11 +50,20 @@
 // @grant		GM_registerMenuCommand
 // @grant		GM_unregisterMenuCommand
 // @connect		pixiv.net
+// @connect		www.pixiv.net
 // @connect		pximg.net
 // @connect		localhost
 // @connect		127.0.0.1
 // @noframes
 // ==/UserScript==
+
+/*
+ * 本文件基于 Mapaler/PixivUserBatchDownload 5.22.154 修改（本地版本 5.23.1）：
+ * 1. 入口改为右下角固定悬浮窗，不再依赖 P 站页面结构寻找按钮插入点；
+ * 2. 作品页的画师 ID 支持通过 /ajax/illust/{id} 补全，页面结构变化时仍能使用；
+ * 3. 适配 SPA 路由切换，悬浮入口不会因页面重绘而丢失；
+ * 4. 适配 Pixiv 新版原图文件名（作品ID后带 hash），illust.filename 统一去掉 hash。
+ */
 
 (function() {
 	'use strict';
@@ -83,7 +92,7 @@ const mainDivSearchCssSelector = [
 	{selectors: '#spa-contents .user-stats'}, // 手机版用户页
 	{selectors: '#spa-contents .user-details-card'}, // 手机版作品页
 	// PC版 单个作品页
-	{selectors: ':scope main+aside section)',
+	{selectors: ':scope main+aside section',
 		fallcack: (node) => {
 			const ele = node.querySelector(':scope main+aside section');
 			return ele?.closest('section');
@@ -102,8 +111,6 @@ const mainDivSearchCssSelector = [
 const searchListCssPath = ':scope>div>div:nth-of-type(6)>div>section>div:nth-of-type(2)>ul';
 //作者页面“主页”按钮的CSS位置（用来获取作者ID）
 const userMainPageCssPath = ":scope nav>a";
-//作品页，收藏按钮的CSS位置（用来获取当前作品ID）
-const artWorkStarCssPath = ":scope main>section>div>div>figcaption>div>div>ul>li:nth-of-type(2)>a";
 //作品页，作者头像链接的CSS位置（用来获取作者ID）
 const artWorkUserHeadCssPath = ":scope aside>section>h2>div>a";
 
@@ -183,6 +190,8 @@ let thisPageUserid = null, //当前页面的画师ID
 	thisPageIllustid = null, //当前页面的作品ID
 	downIllustMenuId = null, //下载当前作品的菜单的ID（Tampermonker菜单内的指针）
 	recommendList = null; //推荐作品列表Dom位置
+const illustUserIdCache = new Map(); //作品ID → 画师ID 的缓存（来自 /ajax/illust/{id}）
+let illustUserIdPending = null; //正在请求画师ID的作品ID，避免重复请求
 
 const startDelayAjaxTimes = 100; //开始执行延迟的ajax次数
 const ajaxDelayDuration = 1000; //每次延迟的时间
@@ -1340,7 +1349,9 @@ function parseIllustUrl(url) {
 	{
 		//为了兼容老的
 		obj.url_without_page = `${src.origin}${regRes[1]}`;
-		obj.filename = regRes[2];
+		//Pixiv 新原图地址会在作品ID后加一段 hash（如 127426096-8d0b..._p3.jpg）；
+		//illust.filename 只保留 <id>_p / <id>_ugoira，hash 仍由 parsedURL 保存供下载地址使用。
+		obj.filename = `${regRes[3]}${/_ugoira$/i.test(regRes[2]) ? "_ugoira" : "_p"}`;
 		//id直接在原始数据有
 		obj.token = regRes[4];
 		obj.extention = regRes[5];
@@ -1375,46 +1386,62 @@ function getIllustDownUrl(scheme, userInfo, illust, page)
 	//return `${illust.parsedURL.protocol}//${illust.parsedURL.host}${illust.parsedURL.path_before_page}${page}.${illust.extention}`;
 }
 
+//仅从当前地址获取作品ID（SPA 切换页面后不会拿到上一个页面的旧数据）
+function getRouteIllustId()
+{
+	const regRes = /\/(?:artworks|i)\/(\d+)/i.exec(location.pathname); //新地址：https://www.pixiv.net/artworks/123456
+	if (regRes) return parseInt(regRes[1],10);
+	const queryId = parseInt(getQueryString("illust_id"),10); //老地址：https://www.pixiv.net/member_illust.php?illust_id=123456
+	return queryId || null;
+}
+//获取当前作品ID
+function getCurrentIllustId()
+{
+	return getRouteIllustId() || thisPageIllustid;
+}
 //获取当前用户ID
 function getCurrentUserId()
 {
 	//从URL获取作者ID
 	function getUserIdFromUrl(url) {
+		if (!url) return null;
 		let userid = parseInt(getQueryString("id",url),10); //老地址：https://www.pixiv.net/member_illust.php?id=3896348
 		if (!userid)
 		{
-			const regSrc = new RegExp("users/(\\d+)", "ig"); //新地址：https://www.pixiv.net/users/3896348
-			const regRes = regSrc.exec(url.pathname);
+			const regRes = /users\/(\d+)/i.exec(url.pathname); //新地址：https://www.pixiv.net/users/3896348
 			if (regRes) {
-				return parseInt(regRes[1],10);
+				userid = parseInt(regRes[1],10);
 			}
 		}
 		return userid;
 	}
-	let userid = getUserIdFromUrl(document.location);
-	if(!userid)
+	let userid = getUserIdFromUrl(document.location) || thisPageUserid;
+	if (!userid)
 	{
-		userid = thisPageUserid;
-		if (mainDiv)
+		const illustid = getCurrentIllustId();
+		if (illustid && illustUserIdCache.has(illustid))
 		{
-			const userMainPageLink = mainDiv.querySelector(userMainPageCssPath); //作者主页的“主页”按钮
-			//var artWorkLink = mainDiv.querySelector(artWorkStarCssPath);
-			const userHeadLink = mainDiv.querySelector(artWorkUserHeadCssPath);
-			if (userMainPageLink) //如果是作者页面
+			userid = illustUserIdCache.get(illustid);
+		}
+	}
+	if (!userid && mainDiv)
+	{
+		const userMainPageLink = mainDiv.querySelector(userMainPageCssPath); //作者主页的“主页”按钮
+		const userHeadLink = mainDiv.querySelector(artWorkUserHeadCssPath);
+		if (userMainPageLink) //如果是作者页面
+		{
+			userid = getUserIdFromUrl(userMainPageLink);
+		}
+		if (userHeadLink) //如果是作品页面
+		{
+			userid = getUserIdFromUrl(userHeadLink);
+		}
+		if(pubd.touch)
+		{
+			const touch_userHeadLink = mainDiv.querySelector('.user-details-card .user-details-icon'); //手机版作品页
+			if (touch_userHeadLink)
 			{
-				userid = getUserIdFromUrl(userMainPageLink);
-			}
-			if (userHeadLink) //如果是作品页面
-			{
-				userid = getUserIdFromUrl(userHeadLink);
-			}
-			if(pubd.touch)
-			{
-				const touch_userHeadLink = mainDiv.querySelector('.user-details-card .user-details-icon'); //如果是作品页面
-				if (touch_userHeadLink) //如果是作品页面
-				{
-					userid = getUserIdFromUrl(touch_userHeadLink);
-				}
+				userid = getUserIdFromUrl(touch_userHeadLink);
 			}
 		}
 	}
@@ -1424,6 +1451,11 @@ function getCurrentUserId()
 function toggleStar(userid)
 {
 	userid = userid || getCurrentUserId();
+	if (!userid)
+	{
+		console.warn("PUBD：当前页面未识别到画师，无法快速收藏。");
+		return;
+	}
 	const res = pubd.fastStarList.toggle(userid);
 	if (res)
 	{ //添加
@@ -1438,7 +1470,13 @@ function toggleStar(userid)
 //检查是否有画师并改变星星状态
 function checkStar()
 {
+	if (!pubd.start) return false;
 	const userid = getCurrentUserId();
+	if (!userid)
+	{ //没有画师上下文时不要误判
+		pubd.start.star.classList.remove("stars");
+		return false;
+	}
 	const res = pubd.fastStarList.has(userid);
 	
 	if (res)
@@ -1485,7 +1523,15 @@ function buildbtnStart() {
 	//btnStart.addEventListener("mouseenter",function(){pubd.menu.show()});
 	star.onclick = function(){toggleStar();};
 	menu.onclick = function(){pubd.menu.classList.toggle("display-none");};
-	caption.onclick = function(){pubd.menu.downthis.click();};
+	caption.onclick = function(){
+		if (getCurrentUserId()) //有画师就直接打开批量下载窗口
+		{
+			pubd.menu.downthis.click();
+		}else //否则打开菜单，至少还能进入选项
+		{
+			pubd.menu.classList.toggle("display-none");
+		}
+	};
 	return btnStart;
 }
 
@@ -1512,22 +1558,22 @@ function buildbtnMenu() {
 	var menu = new pubdMenu("pubd-menu-main");
 	menu.id = "pubd-menu";
 	menu.downillust = menu.add("下载当前作品", "pubd-menu-this-illust", function(e) {
+		const illustid = getRouteIllustId();
+		if (!illustid) return;
 		pubd.dialog.downillust.show(
 			(document.body.clientWidth - 500)/2,
 			globalThis.scrollY+150,
-			{id:getQueryString('illust_id',
-			pubd.touch ? 
-			mainDiv.querySelector('.illust-details-content .work-stats>a') : //手机版
-			mainDiv.querySelector(artWorkStarCssPath) //新版Vue结构
-			)}
+			{id: illustid}
 		);
 		menu.hide();
 	});
 	menu.downthis = menu.add("下载该画师所有作品", "pubd-menu-this-user", function(e) {
+		const userid = getCurrentUserId();
+		if (!userid) return;
 		pubd.dialog.downthis.show(
 			(document.body.clientWidth - 440)/2,
 			globalThis.scrollY+100,
-			{id:getCurrentUserId()}
+			{id: userid}
 		);
 		menu.hide();
 	});
@@ -3920,13 +3966,56 @@ function pathSafe(str = "", type = "path", newChar = "") { //去除Windows下无
 function Main(touch) {
 	if (!mdev) { //不是开发模式时加载CSS资源
 		let css = GM_getResourceText("pubd-style");
-		if (css.includes('@-moz-document')) {
-			let cssStart = css.indexOf("{", css.indexOf('domain("www.pixiv.net")'))+1,
-				cssEnd = css.lastIndexOf("}");
-			css = css.substring(cssStart, cssEnd);
+		if (typeof css === "string" && css) {
+			if (css.includes('@-moz-document')) {
+				let cssStart = css.indexOf("{", css.indexOf('domain("www.pixiv.net")'))+1,
+					cssEnd = css.lastIndexOf("}");
+				css = css.substring(cssStart, cssEnd);
+			}
+			GM_addStyle(css);
+		}else
+		{
+			console.warn("PUBD：未能加载 ui.css 资源，界面样式可能不完整。");
 		}
-		GM_addStyle(css);
 	}
+
+	//右下角悬浮入口样式：直接写在脚本里，不依赖 ui.css 与 P 站页面结构
+	GM_addStyle(`
+		.pubd-btnStartInsertPlace.pubd-float {
+			position: fixed !important;
+			top: auto !important;
+			left: auto !important;
+			right: 24px !important;
+			bottom: 24px !important;
+			margin: 0 !important;
+			z-index: 8000 !important;
+		}
+		.pubd-btnStartInsertPlace.pubd-float .pubd-start {
+			box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+		}
+		.pubd-btnStartInsertPlace.pubd-float .pubd-menu {
+			top: auto !important;
+			left: auto !important;
+			right: 0 !important;
+			bottom: calc(100% + 8px) !important;
+			max-height: calc(100vh - 96px);
+			overflow-y: auto;
+		}
+		#pubd-float.display-none,
+		#pubd-float .display-none {
+			display: none !important;
+		}
+		.pubd-touch .pubd-btnStartInsertPlace.pubd-float {
+			right: 16px !important;
+			bottom: 16px !important;
+		}
+		@media (max-width: 600px) {
+			.pubd-btnStartInsertPlace.pubd-float {
+				right: 16px !important;
+				bottom: 16px !important;
+			}
+		}
+	`);
 
 	//删除以前储存的账号密码
 	let cfgVer = GM_getValue("pubd-configversion");
@@ -3984,10 +4073,16 @@ function Main(touch) {
 		);
 	});
 	GM_registerMenuCommand("PUBD-下载该画师", function(){
+		const userid = getCurrentUserId();
+		if (!userid)
+		{
+			alert("PUBD：当前页面没有识别到画师。");
+			return;
+		}
 		pubd.dialog.downthis.show(
 			(document.body.clientWidth - 440)/2,
 			globalThis.scrollY+100,
-			{id:getCurrentUserId()}
+			{id:userid}
 		);
 	});
 
@@ -4025,51 +4120,157 @@ function Main(touch) {
 		);
 	});
 
-	let reInsertStartFunc;
-	GM_registerMenuCommand("PUBD-重新寻找开始按钮", function(){
-		reInsertStartFunc();
-	});
-
-
-	//建立开始按钮
+	//建立右下角悬浮入口。入口直接挂在 body 上，不依赖 P 站页面结构，也不会随内容区重绘被删除。
 	const btnStartBox = document.createElement("div");
-	btnStartBox.className = "pubd-btnStartInsertPlace";
+	btnStartBox.id = "pubd-float";
+	btnStartBox.className = "pubd-btnStartInsertPlace pubd-float";
 	pubd.start = btnStartBox.appendChild(buildbtnStart());
 	pubd.menu = btnStartBox.appendChild(buildbtnMenu());
-	//添加开始按钮，开始按钮内容直接固定为 btnStartBox
-	function insertStartBtn(btnStartInsertPlace)
+	document.body.appendChild(btnStartBox);
+
+	//点击按钮以外的地方或按 Esc 收起菜单
+	btnStartBox.addEventListener("click", e => e.stopPropagation());
+	document.addEventListener("click", () => pubd.menu.hide());
+	document.addEventListener("keydown", e => {
+		if (e.key === "Escape") pubd.menu.hide();
+	});
+
+	//获取当前页面类型：画师页 / 作品页 / 其它
+	function getCurrentPageContext()
 	{
-		if (btnStartInsertPlace == undefined)
+		const illustid = getRouteIllustId();
+		if (illustid) //作品页
 		{
-			console.error("PUBD：未找到开始按钮插入点。");
-			return false;
-		}else
-		{
-			if (/^\/artworks\//i.test(location.pathname)) //如果是作品页面，显示下载当前作品按钮
-			{
-				pubd.menu.downillust.classList.remove("display-none");
-				downIllustMenuId = GM_registerMenuCommand("PUBD-下载该作品", function(){
-					pubd.dialog.downillust.show(
-						(document.body.clientWidth - 500)/2,
-						globalThis.scrollY+150,
-						{id:getQueryString('illust_id',
-							pubd.touch ? 
-							mainDiv.querySelector('.illust-details-content .work-stats>a') : //手机版
-							mainDiv.querySelector(artWorkStarCssPath) //新版Vue结构
-							)}
-					);
-				});
-			}else
-			{
-				pubd.menu.downillust.classList.add("display-none");
-				GM_unregisterMenuCommand(downIllustMenuId);
-			}
-			checkStar(); //检查是否有收藏
-			//插入开始操作按钮
-			btnStartInsertPlace.appendChild(btnStartBox);
-			console.log("PUBD：已插入开始按钮。 %o", btnStartBox);
-			return true;
+			return {type: "artwork", illustid, userid: getCurrentUserId()};
 		}
+		const path = location.pathname;
+		if (/\/users\/\d+/i.test(path) || /\/(?:member|member_illust)\.php$/i.test(path)) //画师页
+		{
+			return {type: "user", illustid: null, userid: getCurrentUserId()};
+		}
+		return {type: null, illustid: null, userid: null};
+	}
+
+	//作品页通过接口补全画师ID：P 站页面结构变化后，仍能“下载该画师所有作品”。
+	function resolveIllustUserId()
+	{
+		const illustid = getRouteIllustId();
+		if (!illustid || getCurrentUserId() || illustUserIdCache.has(illustid) || illustUserIdPending === illustid) return;
+		illustUserIdPending = illustid;
+		if (mdev) console.log("PUBD：尝试通过接口获取作品 %d 的画师ID", illustid);
+		GM_xmlhttpRequest({
+			url: `https://www.pixiv.net/ajax/illust/${illustid}`,
+			method: "get",
+			responseType: "text",
+			timeout: 10000,
+			onload: function(response) {
+				if (illustUserIdPending === illustid) illustUserIdPending = null;
+				try {
+					const jo = JSON.parse(response.responseText);
+					const userid = parseInt(jo?.body?.userId, 10);
+					if (!jo?.error && userid)
+					{
+						illustUserIdCache.set(illustid, userid);
+						updateStartBtn();
+					}else if (mdev)
+					{
+						console.warn("PUBD：接口未返回画师ID", jo);
+					}
+				} catch (e) {
+					console.warn("PUBD：解析作品信息失败", e);
+				}
+			},
+			onerror: function() {
+				if (illustUserIdPending === illustid) illustUserIdPending = null;
+				if (mdev) console.warn("PUBD：获取作品 %d 的画师ID失败", illustid);
+			},
+			ontimeout: function() {
+				if (illustUserIdPending === illustid) illustUserIdPending = null;
+			},
+		});
+	}
+
+	//根据当前页面更新悬浮入口（可见性、菜单项、收藏状态）
+	function updateStartBtn()
+	{
+		const ctx = getCurrentPageContext();
+		const hasContext = Boolean(ctx.type);
+		btnStartBox.classList.toggle("display-none", !hasContext);
+		if (!hasContext)
+		{
+			pubd.menu.hide();
+			pubd.start.star.classList.add("display-none");
+			return false;
+		}
+
+		const userid = ctx.userid;
+		const illustid = ctx.illustid;
+		pubd.start.star.classList.toggle("display-none", !userid);
+		if (userid) checkStar();
+		pubd.menu.downthis.classList.toggle("display-none", !userid);
+		pubd.menu.downillust.classList.toggle("display-none", !illustid);
+
+		//Tampermonkey 菜单里的“下载该作品”只在作品页注册
+		if (illustid && downIllustMenuId == null)
+		{
+			downIllustMenuId = GM_registerMenuCommand("PUBD-下载该作品", function(){
+				const illustid = getRouteIllustId();
+				if (!illustid) return;
+				pubd.dialog.downillust.show(
+					(document.body.clientWidth - 500)/2,
+					globalThis.scrollY+150,
+					{id: illustid}
+				);
+			});
+		}else if (!illustid && downIllustMenuId != null)
+		{
+			GM_unregisterMenuCommand(downIllustMenuId);
+			downIllustMenuId = null;
+		}
+		return true;
+	}
+
+	//重新识别当前页面的主要内容区（仅用于兼容旧的 DOM 取 ID 方式），并刷新悬浮入口
+	let reInsertStart = true;
+	function refreshPageContext()
+	{
+		mainDiv = null;
+		recommendList = null;
+		const root = touch ? touchRoot : subRoot;
+		if (root && root.children)
+		{
+			for (const node of root.children) {
+				if (recommendList = node.querySelector(searchListCssPath)) //搜索结果页没有单一画师
+				{
+					mainDiv = node;
+					if (mdev) console.debug("mainDiv 为 %o，搜索列表为 %o，", mainDiv, recommendList);
+					break;
+				}
+				const found = mainDivSearchCssSelector.some(entry => {
+					let ele = null;
+					try {
+						ele = node.querySelector(entry.selectors);
+					} catch (e) {
+						if (mdev) console.debug(`${entry.selectors} 获取主要区域异常`, e);
+					}
+					if (!ele && typeof entry.fallcack === "function")
+					{
+						ele = entry.fallcack(node);
+					}
+					if (ele)
+					{
+						mainDiv = node;
+						if (mdev) console.debug("mainDiv 为 %o ，匹配条目为 %o", mainDiv, entry);
+						return true;
+					}
+					return false;
+				});
+				if (found) break;
+			}
+		}
+		updateStartBtn();
+		resolveIllustUserId();
+		reInsertStart = false;
 	}
 
 	/*
@@ -4079,77 +4280,36 @@ function Main(touch) {
 	const rootNode = document.querySelector("#__next"); //vue框架的root div
 	const wrapper = document.querySelector("#wrapper"); //仍然少量存在的老板页面
 	const touchRoot = wrapper ? wrapper.querySelector("#contents") : null;
+	GM_registerMenuCommand("PUBD-刷新悬浮按钮", refreshPageContext);
 	if (globalThis.MutationObserver && (rootNode || touch)) //如果支持MutationObserver，且是vue框架
 	{
-		let reInsertStart = true; //是否需要重新插入开始按钮
-		let changeIllustUser = new MutationObserver(function(mutationsList, observer) {
-			if (mdev) console.log("作者链接 href 改变了",mutationsList);
-			checkStar();
-		});
-
-		reInsertStartFunc = ()=>{
-			for (const node of (touch ? touchRoot : subRoot).children) {
-				if (recommendList = node.querySelector(searchListCssPath)) {//如果是搜索结果界面而非用户/作品界面
-					mainDiv = node; //重新选择主div
-					if (mdev) console.debug("mainDiv 为 %o，搜索列表为 %o，", mainDiv, recommendList);
-					reInsertStart = false;
-					break;
-				} else {
-					const foundStartBtn = mainDivSearchCssSelector.some(entry => {
-						let btnStartInsertPlace,
-							cssS = entry.selectors,
-							fallcack = entry.fallcack;
-						try {
-							btnStartInsertPlace = node.querySelector(cssS);
-						} catch (e) {
-							if (mdev) console.error(`${cssS} 获取开始按钮容器异常`, e);
-							if (typeof fallcack === 'function') {
-								if (mdev) console.debug('尝试使用配置的 fallcack 重新获取');
-								btnStartInsertPlace = fallcack(node);
-							} else {
-								if (mdev) console.debug('未配置 fallcack 无法获取');
-							}
-						}
-						if(btnStartInsertPlace) {
-							mainDiv = node; //重新选择主div
-							if (mdev) console.debug("mainDiv 为 %o ，始按钮插入点条目为 %o",mainDiv,entry);
-							reInsertStart = !insertStartBtn(btnStartInsertPlace); //插入开始按钮
-
-							const userHeadLink = mainDiv.querySelector(artWorkUserHeadCssPath);
-							if (userHeadLink) //如果是作品页面
-							{
-								changeIllustUser.observe(userHeadLink, {attributeFilter:["href"]});
-							}
-							return true;
-						}else return false;
-					})
-					if (foundStartBtn) break; //如果插入了开始按钮，就退出循环
-				}
-			}
-		}
-		let observerLoop = new MutationObserver(function(mutationsList, observer) {
-			const removedNodes = mutationsList.flatMap(mutation=>[...mutation.removedNodes]);
-			//const addNodes = mutationsList.flatMap(mutation=>[...mutation.addNodes]);
-			//当在P站首页的时候，不需要生效
-			if (location.pathname.substring(1).length == 0) {
-				console.log("PUBD：P站首页不需要执行。");
-				return;
-			}
-
-			//如果被删除的节点里有我们的开始按钮，就重新插入；或者搜索列表被删除
-			if (!document.body.contains(btnStartBox) || removedNodes.some(node=>node.contains(btnStartBox)))
+		let lastHref = location.href;
+		const observerLoop = new MutationObserver(function(mutationsList, observer) {
+			//SPA 路由切换时重新识别页面，并清除上一个页面的旧 ID
+			if (location.href !== lastHref)
 			{
-				console.log('PUBD：找不到开始按钮');
-				mainDiv = null;
+				lastHref = location.href;
+				thisPageUserid = null;
+				thisPageIllustid = null;
+				illustUserIdPending = null;
 				reInsertStart = true;
 			}
 
-			//搜索新的主div并插入开始按钮
-			if (reInsertStart)
+			//悬浮入口被页面清掉时重新挂回 body
+			if (!document.body.contains(btnStartBox))
 			{
-				reInsertStartFunc();
+				console.log("PUBD：悬浮入口丢失，重新挂载。");
+				document.body.appendChild(btnStartBox);
+				reInsertStart = true;
 			}
 
+			if (reInsertStart)
+			{
+				refreshPageContext();
+			}
+
+			if (!subRoot) return;
+			const removedNodes = mutationsList.flatMap(mutation=>[...mutation.removedNodes]);
 			//作品页面显示推荐的部分
 			let otherWorks;
 			if (!recommendList && (otherWorks = subRoot.querySelector(".gtm-illust-recommend-zone") || subRoot.querySelector("section h3")?.parentElement?.parentElement?.parentElement))
@@ -4173,51 +4333,56 @@ function Main(touch) {
 				}
 			}
 		});
-		//只执行一次的，插找P站新的根节点的位置
-		let observerFindSubRoot = new MutationObserver(function(mutationsList, observer) {
+		//寻找 P 站新的子 root 位置
+		const observerFindSubRoot = new MutationObserver(function(mutationsList, observer) {
 			for (const mutation of mutationsList) {
 				if (mdev) console.debug("const mutation of mutationsList %o", mutation);
 				for (const node of mutation.addedNodes) {
 					if (mdev) console.debug("node of mutation.addedNodes %o", node);
-					if(!node.id){ //如果 root 下新增没有 id 的 node，就开始处理
+					if (node.nodeType === Node.ELEMENT_NODE && !node.id) //如果 root 下新增没有 id 的 node，就开始处理
+					{
 						//一直循环到下面有多个 node 时，当作子root，否则继续往下。
 						subRoot = node;
-						while (subRoot.childNodes.length == 1) {
-							subRoot = subRoot.childNodes[0];
+						while (subRoot && subRoot.children && subRoot.children.length == 1) {
+							subRoot = subRoot.firstElementChild;
 						}
 						if (mdev) console.log("subRoot 为 %o", subRoot);
-						//observer.disconnect();
-						observerLoop.observe(document.body, {childList:true, subtree:true});
+						refreshPageContext();
 						return;
 					}else continue;
 				}
 			}
 		});
+
+		//始终监听 body，保证 SPA 路由切换时悬浮入口状态能跟着更新
+		observerLoop.observe(document.body, {childList:true, subtree:true});
 		if (rootNode) {
 			observerFindSubRoot.observe(rootNode, {childList:true, subtree:false});
-			//2025-07-25，不知道怎么回事P站的源代码突然在服务端全部渲染好了
+			//2025-07-25，P站的源代码突然在服务端全部渲染好了
 			if (rootNode.hasChildNodes()) {
-				subRoot = rootNode.firstElementChild.lastElementChild;
-				reInsertStartFunc();
+				const firstNode = rootNode.firstElementChild;
+				subRoot = firstNode ? firstNode.lastElementChild : null;
+				refreshPageContext();
 			}
-		} else {
-			observerLoop.observe(touchRoot, {childList:true, subtree:true});
+		}else
+		{
+			refreshPageContext();
 		}
 	}else if(rootNode == undefined)
 	{
 		if (wrapper) //仍然少量存在的老板页面
 		{
 			console.log('PUBD：你访问的是仍然少量存在的老板页面。');
-			insertStartBtn(document.querySelector("._user-profile-card")) || //老版用户资料页
-			insertStartBtn(document.querySelector(".ui-layout-west aside")) || //老版作品页
-			insertStartBtn(document.querySelector(".introduction")) //老版未登录页面
-			;
+			mainDiv = document.body; //让旧的 DOM 取 ID 逻辑还能在 body 范围内查找
 		}else
 		{
-			console.log('PUBD：未找到 root div，可能P站又改版了，程序得修改。');
+			console.log('PUBD：未找到 root div，可能P站又改版了，程序仍会显示悬浮入口。');
 		}
+		updateStartBtn();
+		resolveIllustUserId();
 	}else
 	{
+		updateStartBtn();
 		alert('PUBD：您的浏览器不支持 MutationObserver，请使用最新浏览器。');
 	}
 }

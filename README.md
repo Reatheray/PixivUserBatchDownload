@@ -1,4 +1,10 @@
 # PixivUserBatchDownload
+
+> **本 Fork 说明**：基于上游 `5.22.154` 修改，当前版本 `5.23.1`。
+> - 脚本入口改为右下角固定悬浮窗，不再依赖 P 站页面结构查找插入点；
+> - 适配 Pixiv 新版原图文件名（作品 ID 后带 hash），`illust.filename` 统一去掉 hash，保存路径中的 `%{page}` 可正常使用；
+> - 作品页支持通过 `/ajax/illust/{id}` 补全画师 ID，并适配 SPA 路由切换。
+
 中文名：“[P站](//www.pixiv.net/member.php?id=3896348)画师个人作品批量下载工具”，简称 PUBD。
 
 * #### 为什么要做 PUBD？
