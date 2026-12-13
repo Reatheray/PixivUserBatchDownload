@@ -7,7 +7,7 @@
 // @description:zh-CN	配合Aria2，一键批量下载P站画师的全部作品（入口改为右下角悬浮窗）
 // @description:zh-TW	配合Aria2，一鍵批量下載P站畫師的全部作品（入口改為右下角懸浮窗）
 // @description:zh-HK	配合Aria2，一鍵批量下載P站畫師的全部作品（入口改為右下角懸浮窗）
-// @version		5.23.1
+// @version		5.25.3
 // @author		Mapaler <mapaler@163.com>
 // @copyright	2016~2024+, Mapaler <mapaler@163.com>
 // @license		GNU General Public License v3.0 or later
@@ -49,6 +49,7 @@
 // @grant		GM_addValueChangeListener
 // @grant		GM_registerMenuCommand
 // @grant		GM_unregisterMenuCommand
+// @grant		GM_setClipboard
 // @connect		pixiv.net
 // @connect		www.pixiv.net
 // @connect		pximg.net
@@ -58,11 +59,14 @@
 // ==/UserScript==
 
 /*
- * 本文件基于 Mapaler/PixivUserBatchDownload 5.22.154 修改（本地版本 5.23.1）：
+ * 本文件基于 Mapaler/PixivUserBatchDownload 5.22.154 修改（本地版本 5.25.3）：
  * 1. 入口改为右下角固定悬浮窗，不再依赖 P 站页面结构寻找按钮插入点；
  * 2. 作品页的画师 ID 支持通过 /ajax/illust/{id} 补全，页面结构变化时仍能使用；
  * 3. 适配 SPA 路由切换，悬浮入口不会因页面重绘而丢失；
- * 4. 适配 Pixiv 新版原图文件名（作品ID后带 hash），illust.filename 统一去掉 hash。
+ * 4. 适配 Pixiv 新版原图文件名（作品ID后带 hash），illust.filename 统一去掉 hash；
+ * 5. 下载画师弹窗新增本页日期范围、快捷时间段与作品 ID 范围筛选，可覆盖方案中的下载过滤器；
+ * 6. Alt+点击作品缩略图复制作品 ID（不打开作品页）；
+ * 7. 日期输入改为自动格式化文本 + 仅显示当前月的日历弹层，说明改用 ? 角标按需查看。
  */
 
 (function() {
@@ -924,6 +928,376 @@ const LabelInput = function(text, classname, name, type, value, beforeText, titl
 		label.appendChild(ipt);
 	return label;
 };
+
+//日期工具：统一使用本地时区
+function pubdPad2(num) { return String(num).padStart(2, "0"); }
+function pubdFormatDateValue(date) {
+	return `${date.getFullYear()}-${pubdPad2(date.getMonth() + 1)}-${pubdPad2(date.getDate())}`;
+}
+function pubdParseDateString(str) {
+	const regRes = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str || "");
+	if (!regRes) return null;
+	const year = parseInt(regRes[1], 10);
+	const month = parseInt(regRes[2], 10);
+	const day = parseInt(regRes[3], 10);
+	const date = new Date(year, month - 1, day);
+	if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+	return date;
+}
+function pubdMaskDateInputValue(raw) {
+	const digits = String(raw || "").replace(/\D/g, "").slice(0, 8);
+	if (digits.length <= 4) return digits;
+	if (digits.length <= 6) return `${digits.slice(0, 4)}-${digits.slice(4)}`;
+	return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6)}`;
+}
+
+//创建日期选择器：文本输入自动格式化 + 仅显示当前月的固定定位日历弹层
+function createPubdDatePicker() {
+	let popup = null;
+	let targetInput = null;
+	let viewYear = 0;
+	let viewMonth = 0;
+
+	function ensurePopup() {
+		if (popup && document.body.contains(popup)) return popup;
+		popup = document.createElement("div");
+		popup.id = "pubd-datepicker";
+		popup.setAttribute("role", "dialog");
+		popup.setAttribute("aria-label", "选择日期");
+		popup.addEventListener("click", onPopupClick);
+		document.body.appendChild(popup);
+		return popup;
+	}
+
+	function onPopupClick(e) {
+		if (!targetInput) return;
+		const nav = e.target.closest("[data-nav]");
+		if (nav) {
+			const delta = parseInt(nav.dataset.nav, 10);
+			const date = new Date(viewYear, viewMonth + delta, 1);
+			viewYear = date.getFullYear();
+			viewMonth = date.getMonth();
+			render();
+			position();
+			return;
+		}
+		if (e.target.closest("[data-today]")) {
+			setValue(new Date());
+			return;
+		}
+		if (e.target.closest("[data-clear]")) {
+			targetInput.value = "";
+			notifyInput(targetInput);
+			close();
+			return;
+		}
+		const dayBtn = e.target.closest("[data-day]");
+		if (dayBtn) {
+			setValue(new Date(viewYear, viewMonth, parseInt(dayBtn.dataset.day, 10)));
+		}
+	}
+
+	function setValue(date) {
+		targetInput.value = pubdFormatDateValue(date);
+		notifyInput(targetInput);
+		close();
+	}
+
+	function notifyInput(input) {
+		input.dispatchEvent(new Event("input", { bubbles: true }));
+		input.dispatchEvent(new Event("change", { bubbles: true }));
+	}
+
+	function position() {
+		if (!popup || !targetInput) return;
+		const rect = targetInput.getBoundingClientRect();
+		const popupRect = popup.getBoundingClientRect();
+		let left = rect.left;
+		let top = rect.bottom + 4;
+		if (left + popupRect.width > window.innerWidth - 8) left = window.innerWidth - popupRect.width - 8;
+		if (left < 8) left = 8;
+		if (top + popupRect.height > window.innerHeight - 8) top = rect.top - popupRect.height - 4;
+		if (top < 8) top = 8;
+		popup.style.left = `${left}px`;
+		popup.style.top = `${top}px`;
+	}
+
+	function render() {
+		const first = new Date(viewYear, viewMonth, 1);
+		const startDay = first.getDay();
+		const lastDay = new Date(viewYear, viewMonth + 1, 0).getDate();
+		const today = new Date();
+		const selected = targetInput ? pubdParseDateString(targetInput.value) : null;
+		const isSameDay = (a, b) => a && b && a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+		let html = '<div class="pubd-datepicker-head">'
+			+ '<button type="button" class="pubd-datepicker-nav" data-nav="-1" title="上个月" aria-label="上个月">‹</button>'
+			+ `<span class="pubd-datepicker-title">${viewYear}年${viewMonth + 1}月</span>`
+			+ '<button type="button" class="pubd-datepicker-nav" data-nav="1" title="下个月" aria-label="下个月">›</button>'
+			+ '</div>';
+		html += '<div class="pubd-datepicker-week"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div>';
+		html += '<div class="pubd-datepicker-grid">';
+		for (let i = 0; i < startDay; i++) html += '<span class="pubd-datepicker-blank"></span>';
+		for (let day = 1; day <= lastDay; day++) {
+			const date = new Date(viewYear, viewMonth, day);
+			const classes = ["pubd-datepicker-day"];
+			if (isSameDay(date, today)) classes.push("today");
+			if (isSameDay(date, selected)) classes.push("selected");
+			html += `<button type="button" class="${classes.join(" ")}" data-day="${day}">${day}</button>`;
+		}
+		html += '</div>';
+		html += '<div class="pubd-datepicker-foot">'
+			+ '<button type="button" class="pubd-pagefilter-btn" data-today>今天</button>'
+			+ '<button type="button" class="pubd-pagefilter-btn" data-clear>清除</button>'
+			+ '</div>';
+		popup.innerHTML = html;
+	}
+
+	function open(input) {
+		ensurePopup();
+		if (popup.classList.contains("show") && targetInput === input) {
+			close();
+			return;
+		}
+		targetInput = input;
+		const selected = pubdParseDateString(input.value);
+		const base = selected || new Date();
+		viewYear = base.getFullYear();
+		viewMonth = base.getMonth();
+		render();
+		popup.classList.add("show");
+		position();
+	}
+
+	function close() {
+		if (popup) popup.classList.remove("show");
+		targetInput = null;
+	}
+
+	function createField(id, title, placeholder) {
+		const wrap = document.createElement("span");
+		wrap.className = "pubd-datefield";
+		const input = document.createElement("input");
+		input.type = "text";
+		input.id = input.name = id;
+		input.className = "pubd-pagefilter-date";
+		input.placeholder = placeholder || "YYYY-MM-DD";
+		input.maxLength = 10;
+		input.autocomplete = "off";
+		input.setAttribute("inputmode", "numeric");
+		input.title = title;
+		input.setAttribute("aria-label", title);
+		input.addEventListener("input", function() {
+			const raw = input.value;
+			const caret = input.selectionStart;
+			const digitsBefore = raw.slice(0, caret).replace(/\D/g, "").length;
+			const formatted = pubdMaskDateInputValue(raw);
+			input.value = formatted;
+			let pos = 0, count = 0;
+			while (pos < formatted.length && count < digitsBefore) {
+				if (/\d/.test(formatted[pos])) count++;
+				pos++;
+			}
+			if (formatted[pos] === "-") pos++;
+			input.setSelectionRange(pos, pos);
+			input.classList.toggle("pubd-invalid", formatted.length === 10 && !pubdParseDateString(formatted));
+		});
+		input.addEventListener("blur", function() {
+			input.classList.toggle("pubd-invalid", Boolean(input.value) && !pubdParseDateString(input.value));
+		});
+		const btn = document.createElement("button");
+		btn.type = "button";
+		btn.className = "pubd-datepick-btn";
+		btn.title = "选择日期";
+		btn.setAttribute("aria-label", "选择日期");
+		btn.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="2.5" y="3.5" width="11" height="10" rx="1.5" fill="none" stroke="currentColor"/><path d="M2.5 6.5h11M5.5 2v3M10.5 2v3" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>';
+		btn.onclick = function(e) {
+			e.preventDefault();
+			e.stopPropagation();
+			open(input);
+		};
+		wrap.appendChild(input);
+		wrap.appendChild(btn);
+		return { wrap, input };
+	}
+
+	document.addEventListener("click", function(e) {
+		if (!popup || !popup.classList.contains("show")) return;
+		if (popup.contains(e.target)) return;
+		const field = e.target.closest(".pubd-datefield");
+		if (field && targetInput && field.contains(targetInput)) return;
+		close();
+	}, true);
+	document.addEventListener("keydown", function(e) {
+		if (e.key === "Escape") close();
+	});
+	document.addEventListener("scroll", function() {
+		if (popup && popup.classList.contains("show")) close();
+	}, true);
+
+	return { createField, open, close };
+}
+
+//说明角标：悬停/聚焦显示，点击可固定
+function pubdCreateHelpBadge(helpText, title) {
+	const badge = document.createElement("span");
+	badge.className = "pubd-help";
+	badge.tabIndex = 0;
+	badge.setAttribute("role", "button");
+	badge.setAttribute("aria-label", title || "查看说明");
+	badge.dataset.help = helpText;
+	badge.textContent = "?";
+	return badge;
+}
+function pubdInitHelpTip() {
+	let tip = null;
+	let pinnedBadge = null;
+	function ensureTip() {
+		if (tip && document.body.contains(tip)) return tip;
+		tip = document.createElement("div");
+		tip.id = "pubd-help-tip";
+		document.body.appendChild(tip);
+		return tip;
+	}
+	function positionTip(badge) {
+		ensureTip();
+		tip.textContent = badge.dataset.help || "";
+		tip.style.display = "block";
+		const rect = badge.getBoundingClientRect();
+		const tipRect = tip.getBoundingClientRect();
+		let left = rect.left;
+		let top = rect.bottom + 6;
+		if (left + tipRect.width > window.innerWidth - 8) left = window.innerWidth - tipRect.width - 8;
+		if (left < 8) left = 8;
+		if (top + tipRect.height > window.innerHeight - 8) top = rect.top - tipRect.height - 6;
+		if (top < 8) top = 8;
+		tip.style.left = `${left}px`;
+		tip.style.top = `${top}px`;
+	}
+	function hideTip(force) {
+		if (pinnedBadge && !force) return;
+		if (tip) tip.style.display = "none";
+	}
+	function showTip(badge, pin) {
+		if (!badge) return;
+		if (pin) pinnedBadge = badge;
+		positionTip(badge);
+	}
+	document.addEventListener("mouseover", function(e) {
+		const badge = e.target.closest(".pubd-help");
+		if (badge && !pinnedBadge) showTip(badge, false);
+	});
+	document.addEventListener("mouseout", function(e) {
+		const badge = e.target.closest(".pubd-help");
+		if (badge && !badge.contains(e.relatedTarget) && !pinnedBadge) hideTip(false);
+	});
+	document.addEventListener("focusin", function(e) {
+		const badge = e.target.closest(".pubd-help");
+		if (badge && !pinnedBadge) showTip(badge, false);
+	});
+	document.addEventListener("focusout", function(e) {
+		const badge = e.target.closest(".pubd-help");
+		if (badge && !pinnedBadge) hideTip(false);
+	});
+	document.addEventListener("click", function(e) {
+		const badge = e.target.closest(".pubd-help");
+		if (badge) {
+			e.preventDefault();
+			e.stopPropagation();
+			if (pinnedBadge === badge) {
+				pinnedBadge = null;
+				hideTip(true);
+			} else {
+				pinnedBadge = badge;
+				showTip(badge, true);
+			}
+			return;
+		}
+		if (pinnedBadge) {
+			pinnedBadge = null;
+			hideTip(true);
+		}
+	}, true);
+	document.addEventListener("scroll", function() {
+		if (tip && tip.style.display === "block") hideTip(true);
+	}, true);
+}
+
+//Alt+点击作品缩略图复制作品 ID
+function pubdExtractArtworkId(target) {
+	if (!(target instanceof Element)) return null;
+	if (target.closest(".pubd-dialog, #pubd-float, .pubd-menu, #pubd-datepicker, #pubd-help-tip")) return null;
+	const link = target.closest('a[href*="/artworks/"], a[href*="/i/"]');
+	if (link) {
+		const regRes = (link.getAttribute("href") || "").match(/\/(?:artworks|i)\/(\d+)/i);
+		if (regRes) return parseInt(regRes[1], 10);
+	}
+	const dataNode = target.closest("[data-gtm-value]");
+	if (dataNode && /^\d+$/.test(dataNode.dataset.gtmValue || "")
+		&& (dataNode.querySelector("img") || dataNode.dataset.ga4Label === "thumbnail_link"))
+		return parseInt(dataNode.dataset.gtmValue, 10);
+	const img = target.closest("img");
+	if (img) {
+		const src = img.getAttribute("src") || img.getAttribute("data-src") || "";
+		const regRes = src.match(/(\d+)(?:-[0-9a-zA-Z]+)?_p\d+/i);
+		if (regRes) return parseInt(regRes[1], 10);
+	}
+	return null;
+}
+function pubdCopyText(text) {
+	try {
+		if (typeof GM_setClipboard === "function") {
+			GM_setClipboard(text, "text");
+			return true;
+		}
+	} catch (e) {
+		console.warn("PUBD：GM_setClipboard 复制失败", e);
+	}
+	if (navigator.clipboard && navigator.clipboard.writeText) {
+		navigator.clipboard.writeText(text).catch(function() { pubdFallbackCopy(text); });
+		return true;
+	}
+	return pubdFallbackCopy(text);
+}
+function pubdFallbackCopy(text) {
+	try {
+		const textarea = document.createElement("textarea");
+		textarea.value = text;
+		textarea.style.position = "fixed";
+		textarea.style.left = "-9999px";
+		document.body.appendChild(textarea);
+		textarea.select();
+		const ok = document.execCommand("copy");
+		textarea.remove();
+		return ok;
+	} catch (e) {
+		console.warn("PUBD：复制失败", e);
+		return false;
+	}
+}
+let pubdToastTimer = null;
+function pubdShowToast(text) {
+	let toast = document.getElementById("pubd-toast");
+	if (!toast) {
+		toast = document.createElement("div");
+		toast.id = "pubd-toast";
+		document.body.appendChild(toast);
+	}
+	toast.textContent = text;
+	toast.classList.add("show");
+	clearTimeout(pubdToastTimer);
+	pubdToastTimer = setTimeout(function() { toast.classList.remove("show"); }, 1800);
+}
+function pubdInitArtworkIdCopy() {
+	document.addEventListener("click", function(e) {
+		if (!e.altKey) return;
+		const id = pubdExtractArtworkId(e.target);
+		if (!id) return;
+		e.preventDefault();
+		e.stopImmediatePropagation();
+		if (pubdCopyText(String(id))) pubdShowToast(`已复制作品 ID：${id}`);
+		else pubdShowToast(`作品 ID：${id}（复制失败，请手动复制）`);
+	}, true);
+}
 
 //构建错误信息显示模块
 const ErrorMsg = function() {
@@ -2615,6 +2989,286 @@ function buildDlgDownThis(userid) {
 		}
 	}
 
+	//本页筛选：日期范围 + 作品ID范围（优先于方案中的 downfilter）
+	//放在“默认下载方案”选择区下方，避免挤占下载内容区域
+	var schemeDd = dlg.downSchemeDom ? dlg.downSchemeDom.parentElement : dd;
+	var filterFrame = schemeDd.appendChild(new Frame("本页筛选（优先于方案过滤器）"));
+
+	function makeFilterButton(text, title) {
+		const btn = document.createElement("input");
+		btn.type = "button";
+		btn.className = "pubd-pagefilter-btn";
+		btn.value = text;
+		if (title) btn.title = title;
+		return btn;
+	}
+	function makeNumberInput(id, title, placeholder) {
+		const ipt = document.createElement("input");
+		ipt.type = "number";
+		ipt.id = ipt.name = id;
+		ipt.min = "1";
+		ipt.step = "1";
+		ipt.placeholder = placeholder || "不限";
+		ipt.title = title;
+		ipt.setAttribute("aria-label", title);
+		return ipt;
+	}
+
+	var datePicker = createPubdDatePicker();
+
+	var dateRow = filterFrame.content.appendChild(document.createElement("div"));
+	dateRow.className = "pubd-pagefilter-row";
+	var dateName = dateRow.appendChild(document.createElement("span"));
+	dateName.className = "pubd-pagefilter-name";
+	dateName.textContent = "日期范围";
+	dateName.appendChild(pubdCreateHelpBadge("按本地时区计算，包含起止当天；起止日期可只填一项。", "日期范围说明"));
+	var startField = datePicker.createField("pubd-pagefilter-start", "最小日期（可留空，格式 YYYY-MM-DD）", "最小日期");
+	var startDateInput = startField.input;
+	dateRow.appendChild(startField.wrap);
+	var dateSep = dateRow.appendChild(document.createElement("span"));
+	dateSep.className = "pubd-pagefilter-sep";
+	dateSep.textContent = "至";
+	var endField = datePicker.createField("pubd-pagefilter-end", "最大日期（可留空，格式 YYYY-MM-DD）", "最大日期");
+	var endDateInput = endField.input;
+	dateRow.appendChild(endField.wrap);
+	var btnClearDate = dateRow.appendChild(makeFilterButton("清除日期", "清空日期范围"));
+	btnClearDate.onclick = function() {
+		startDateInput.value = "";
+		endDateInput.value = "";
+		startDateInput.classList.remove("pubd-invalid");
+		endDateInput.classList.remove("pubd-invalid");
+	};
+
+	var quickRow = filterFrame.content.appendChild(document.createElement("div"));
+	quickRow.className = "pubd-pagefilter-quick";
+	const quickRanges = [
+		{label:"今日", kind:"today"},
+		{label:"本周", kind:"week"},
+		{label:"本月", kind:"month"},
+		{label:"最近三个月", months:3},
+		{label:"最近半年", months:6},
+		{label:"最近一年", months:12},
+	];
+	quickRanges.forEach(function(item) {
+		const btn = quickRow.appendChild(makeFilterButton(item.label, item.kind === "week" ? "从本周一开始，包含今天" : "包含今天"));
+		btn.onclick = function() { setQuickRange(item); };
+	});
+
+	var idRow = filterFrame.content.appendChild(document.createElement("div"));
+	idRow.className = "pubd-pagefilter-row";
+	var idName = idRow.appendChild(document.createElement("span"));
+	idName.className = "pubd-pagefilter-name";
+	idName.textContent = "作品 ID";
+	idName.appendChild(pubdCreateHelpBadge("包含边界，留空表示不限；只填最小或最大一项也可以。Alt+点击作品缩略图可复制 ID。", "作品ID范围说明"));
+	var idMinInput = idRow.appendChild(makeNumberInput("pubd-pagefilter-id-min", "最小作品ID（可留空）", "最小ID"));
+	var idSep = idRow.appendChild(document.createElement("span"));
+	idSep.className = "pubd-pagefilter-sep";
+	idSep.textContent = "至";
+	var idMaxInput = idRow.appendChild(makeNumberInput("pubd-pagefilter-id-max", "最大作品ID（可留空）", "最大ID"));
+	var btnClearId = idRow.appendChild(makeFilterButton("清除ID", "清空作品 ID 范围"));
+	btnClearId.onclick = function() {
+		idMinInput.value = "";
+		idMaxInput.value = "";
+	};
+
+	var idHint = filterFrame.content.appendChild(document.createElement("div"));
+	idHint.className = "pubd-pagefilter-hint";
+	idHint.textContent = "Alt+点击作品缩略图可复制 ID";
+
+	var actionRow = filterFrame.content.appendChild(document.createElement("div"));
+	actionRow.className = "pubd-pagefilter-actions";
+	var overrideLabel = actionRow.appendChild(document.createElement("label"));
+	overrideLabel.className = "pubd-pagefilter-override";
+	overrideLabel.style.display = "none";
+	var overrideInput = overrideLabel.appendChild(document.createElement("input"));
+	overrideInput.type = "checkbox";
+	overrideInput.id = overrideInput.name = "pubd-pagefilter-override";
+	overrideInput.checked = true;
+	overrideInput.setAttribute("aria-label", "本页筛选优先");
+	var overrideOption = overrideLabel.appendChild(document.createElement("span"));
+	overrideOption.className = "pubd-pagefilter-option";
+	overrideOption.appendChild(document.createTextNode("本页筛选优先"));
+	overrideOption.appendChild(pubdCreateHelpBadge("勾选后，本页日期/ID 筛选生效时将忽略方案中的下载过滤器；取消勾选则两者同时生效。方案中若还有非日期/ID 的过滤条件，可取消勾选保留它们。", "本页筛选优先说明"));
+	var btnClearAll = actionRow.appendChild(makeFilterButton("重置筛选", "清空日期和作品 ID 筛选"));
+	btnClearAll.onclick = function() {
+		startDateInput.value = "";
+		endDateInput.value = "";
+		idMinInput.value = "";
+		idMaxInput.value = "";
+		startDateInput.classList.remove("pubd-invalid");
+		endDateInput.classList.remove("pubd-invalid");
+	};
+
+	function todayStart() {
+		const now = new Date();
+		return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+	}
+	function shiftMonths(date, months) {
+		const target = new Date(date.getFullYear(), date.getMonth() + months, 1);
+		const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+		target.setDate(Math.min(date.getDate(), lastDay));
+		return target;
+	}
+	function setQuickRange(item) {
+		const today = todayStart();
+		let start = today;
+		if (item.kind === "week")
+		{
+			const mondayOffset = (today.getDay() + 6) % 7; //周一为一周开始
+			start = new Date(today.getFullYear(), today.getMonth(), today.getDate() - mondayOffset);
+		}else if (item.kind === "month")
+		{
+			start = new Date(today.getFullYear(), today.getMonth(), 1);
+		}else if (item.months)
+		{
+			start = shiftMonths(today, -item.months);
+		}
+		startDateInput.value = pubdFormatDateValue(start);
+		endDateInput.value = pubdFormatDateValue(today);
+		startDateInput.classList.remove("pubd-invalid");
+		endDateInput.classList.remove("pubd-invalid");
+	}
+
+	function parseDateInput(input, endOfDay) {
+		const date = pubdParseDateString(input.value);
+		if (!date) return null;
+		if (endOfDay) date.setHours(23, 59, 59, 999);
+		else date.setHours(0, 0, 0, 0);
+		return date.getTime();
+	}
+	function getDateRange() {
+		let start = parseDateInput(startDateInput, false);
+		let end = parseDateInput(endDateInput, true);
+		if (start != null && end != null && start > end)
+		{
+			const tmp = start;
+			start = end;
+			end = tmp;
+		}
+		return {start, end};
+	}
+	function parseIdInput(input) {
+		const id = parseInt(input.value, 10);
+		return Number.isFinite(id) && id > 0 ? id : null;
+	}
+	function getIdRange() {
+		let min = parseIdInput(idMinInput);
+		let max = parseIdInput(idMaxInput);
+		if (min != null && max != null && min > max)
+		{
+			const tmp = min;
+			min = max;
+			max = tmp;
+		}
+		return {min, max};
+	}
+	function normalizeDateRange() {
+		const start = parseDateInput(startDateInput, false);
+		const end = parseDateInput(endDateInput, false);
+		if (start == null || end == null || start <= end) return;
+		const tmp = startDateInput.value;
+		startDateInput.value = endDateInput.value;
+		endDateInput.value = tmp;
+		startDateInput.classList.remove("pubd-invalid");
+		endDateInput.classList.remove("pubd-invalid");
+	}
+	function normalizeIdRange() {
+		const min = parseIdInput(idMinInput);
+		const max = parseIdInput(idMaxInput);
+		if (min == null || max == null || min <= max) return;
+		const tmp = idMinInput.value;
+		idMinInput.value = idMaxInput.value;
+		idMaxInput.value = tmp;
+	}
+	startDateInput.addEventListener("change", normalizeDateRange);
+	endDateInput.addEventListener("change", normalizeDateRange);
+	idMinInput.addEventListener("change", normalizeIdRange);
+	idMaxInput.addEventListener("change", normalizeIdRange);
+	function getIllustDateTimestamp(illust) {
+		const dateStr = illust.create_date || illust.createDate || illust.upload_date || illust.uploadDate;
+		const timestamp = Date.parse(dateStr);
+		return isNaN(timestamp) ? null : timestamp;
+	}
+
+	dlg.pageFilter = {
+		isActive: function() {
+			const date = getDateRange();
+			const idRange = getIdRange();
+			return date.start != null || date.end != null || idRange.min != null || idRange.max != null;
+		},
+		isOverride: function() { return overrideInput.checked; },
+		match: function(illust) {
+			const date = getDateRange();
+			if (date.start != null || date.end != null)
+			{
+				const timestamp = getIllustDateTimestamp(illust);
+				if (timestamp == null) return false;
+				if (date.start != null && timestamp < date.start) return false;
+				if (date.end != null && timestamp > date.end) return false;
+			}
+			const idRange = getIdRange();
+			if (idRange.min != null || idRange.max != null)
+			{
+				const id = parseInt(illust.id, 10);
+				if (!Number.isFinite(id)) return false;
+				if (idRange.min != null && id < idRange.min) return false;
+				if (idRange.max != null && id > idRange.max) return false;
+			}
+			return true;
+		},
+		describe: function() {
+			const date = getDateRange();
+			const idRange = getIdRange();
+			const parts = [];
+			if (date.start != null || date.end != null)
+				parts.push(`日期 ${date.start != null ? pubdFormatDateValue(new Date(date.start)) : "不限"} ~ ${date.end != null ? pubdFormatDateValue(new Date(date.end)) : "不限"}`);
+			if (idRange.min != null || idRange.max != null)
+				parts.push(`ID ${idRange.min != null ? idRange.min : "不限"} ~ ${idRange.max != null ? idRange.max : "不限"}`);
+			return parts.join("，");
+		}
+	};
+
+	dlg.applyPageFilter = function(items) {
+		normalizeDateRange();
+		normalizeIdRange();
+		if (!dlg.pageFilter.isActive())
+			return {active: false, items: items.slice(), unknownDate: 0, unknownId: 0};
+		const date = getDateRange();
+		const idRange = getIdRange();
+		let unknownDate = 0, unknownId = 0;
+		const filtered = items.filter(function(illust) {
+			if (date.start != null || date.end != null)
+			{
+				const timestamp = getIllustDateTimestamp(illust);
+				if (timestamp == null) { ++unknownDate; return false; }
+				if (date.start != null && timestamp < date.start) return false;
+				if (date.end != null && timestamp > date.end) return false;
+			}
+			if (idRange.min != null || idRange.max != null)
+			{
+				const id = parseInt(illust.id, 10);
+				if (!Number.isFinite(id)) { ++unknownId; return false; }
+				if (idRange.min != null && id < idRange.min) return false;
+				if (idRange.max != null && id > idRange.max) return false;
+			}
+			return true;
+		});
+		return {active: true, items: filtered, unknownDate, unknownId};
+	};
+
+	dlg.getEffectiveScheme = function(scheme) {
+		if (dlg.pageFilter.isActive() && overrideInput.checked)
+			return {scheme: Object.assign({}, scheme, {downfilter: ""}), overridden: true};
+		return {scheme: scheme, overridden: false};
+	};
+
+	dlg.logPageFilter = function(result, total) {
+		if (!result.active) return;
+		dlg.log(`本页筛选：${dlg.pageFilter.describe()}；保留 ${result.items.length}/${total} 件作品。`);
+		if (result.unknownDate > 0) dlg.log(`有 ${result.unknownDate} 件作品缺少日期信息，已按日期筛选排除。`);
+		if (result.unknownId > 0) dlg.log(`有 ${result.unknownId} 件作品缺少ID信息，已按ID筛选排除。`);
+	};
+
 	var dt = document.createElement("dt");
 	dd.insertAdjacentElement("afterend",dt);
 	dt.innerHTML = "信息获取进度";
@@ -3014,16 +3668,31 @@ function buildDlgDownThis(userid) {
 		var scheme = dlg.schemes[dlg.downSchemeDom.selectedIndex];
 		var contentType = dlg.dcType[1].checked ? 1 : 0;
 		var userInfo = dlg.user.info;
-		var illustsItems = contentType == 0 ? dlg.user.illusts.item : dlg.user.bookmarks.item; //将需要分析的数据储存到works里
+		var illustsItems = (contentType == 0 ? dlg.user.illusts.item : dlg.user.bookmarks.item).slice(); //复制一份，避免修改原数组
 		dlg.log("正在生成文本信息");
 
 		try {
 			var outTxtArr;
-			if (event.ctrlKey)
+			const ctrlKey = event && event.ctrlKey;
+			if (ctrlKey)
 			{
+				if (dlg.pageFilter.isActive()) dlg.log("Ctrl 输出模式不应用本页筛选。");
 				outTxtArr = showMask(scheme.textout, scheme.masklist, userInfo, null, 0);
 			}else
 			{
+				const filterResult = dlg.applyPageFilter(illustsItems);
+				dlg.logPageFilter(filterResult, illustsItems.length);
+				if (filterResult.active && filterResult.items.length === 0)
+				{
+					dlg.textoutTextarea.value = "";
+					return;
+				}
+				illustsItems = filterResult.items;
+				const effective = dlg.getEffectiveScheme(scheme);
+				scheme = effective.scheme;
+				if (effective.overridden) dlg.log("本页筛选已覆盖方案中的下载过滤器（downfilter）。");
+				else if (filterResult.active) dlg.log("本页筛选与方案中的下载过滤器同时生效。");
+
 				outTxtArr = illustsItems.map(function(illust) {
 					var page_count = illust.page_count;
 					if (illust.type == "ugoira" && illust.ugoira_metadata) //动图
@@ -3059,14 +3728,35 @@ function buildDlgDownThis(userid) {
 		var works = (contentType == 0 ? dlg.user.illusts : dlg.user.bookmarks);
 		var illustsItems = works.item.concat(); //为了不改变原数组，新建一个数组
 
+		const filterResult = dlg.applyPageFilter(illustsItems);
+		dlg.logPageFilter(filterResult, illustsItems.length);
+		if (filterResult.active && filterResult.items.length === 0) return;
+		illustsItems = filterResult.items;
+		const effective = dlg.getEffectiveScheme(scheme);
+		scheme = effective.scheme;
+		if (effective.overridden) dlg.log("本页筛选已覆盖方案中的下载过滤器（downfilter）。");
+		else if (filterResult.active) dlg.log("本页筛选与方案中的下载过滤器同时生效。");
+
+		const filteredPicCount = illustsItems.reduce(function(sum, illust) {
+			let page_count = parseInt(illust.page_count, 10) || 0;
+			if (illust.type == "ugoira" && illust.ugoira_metadata) //动图
+				page_count = illust.ugoira_metadata.frames.length;
+			return sum + page_count;
+		}, 0);
+		if (filteredPicCount <= 0)
+		{
+			dlg.log("本页筛选后没有可下载的图片。");
+			return;
+		}
+
 		let termwiseType = parseInt(getValueDefault("pubd-termwiseType", 2));
-		if (works.picCount > changeTermwiseCount && termwiseType ==2)
+		if (filteredPicCount > changeTermwiseCount && termwiseType ==2)
 		{
 			dlg.log(`图片总数超过${changeTermwiseCount}张，自动切换为使用按作品逐项发送模式。`);
 			termwiseType = 1;
 		}
 		if (termwiseType == 0)
-			dlg.log("开始按图片逐项发送（约 "+works.picCount+" 次请求），⏳请耐心等待。");
+			dlg.log("开始按图片逐项发送（约 "+filteredPicCount+" 次请求），⏳请耐心等待。");
 		else if (termwiseType == 1)
 			dlg.log("开始按作品逐项发送（约 "+illustsItems.length+" 次请求），⏳请耐心等待。");
 		else if (termwiseType == 2)
@@ -3078,7 +3768,7 @@ function buildDlgDownThis(userid) {
 			return;
 		}
 		var downP = { progress: dlg.progress, current: 0, max: 0 };
-		downP.max = works.picCount; //获取总需要下载发送的页数
+		downP.max = filteredPicCount; //筛选后需要下载发送的页数
 
 		var aria2 = new Aria2(scheme.rpcurl); //生成一个aria2对象
 		sendToAria2_illust(aria2, termwiseType, illustsItems, userInfo, scheme, downP, function() {
@@ -4015,7 +4705,272 @@ function Main(touch) {
 				bottom: 16px !important;
 			}
 		}
+		.pubd-pagefilter-row {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			gap: 4px;
+			margin: 4px 0;
+			font-size: 12px;
+		}
+		.pubd-pagefilter-name {
+			display: flex;
+			align-items: flex-start;
+			gap: 4px;
+			width: 70px;
+			box-sizing: border-box;
+			color: #1f1f1f;
+			text-align: left;
+			white-space: nowrap;
+		}
+		.pubd-pagefilter-sep {
+			color: #666;
+		}
+		.pubd-pagefilter-row input[type="number"] {
+			width: 110px;
+			height: 22px;
+			padding: 0 4px;
+			color: #333;
+			font-size: 12px;
+			border: 1px solid #becad7;
+			border-radius: 3px;
+			background: #fff;
+			box-sizing: border-box;
+		}
+		.pubd-datefield {
+			display: inline-flex;
+			align-items: center;
+		}
+		.pubd-pagefilter-date {
+			width: 84px;
+			height: 22px;
+			padding: 0 4px;
+			color: #333;
+			font-size: 12px;
+			border: 1px solid #becad7;
+			border-right: none;
+			border-radius: 3px 0 0 3px;
+			background: #fff;
+			box-sizing: border-box;
+		}
+		.pubd-pagefilter-date.pubd-invalid {
+			border-color: #d9534f;
+			background: #fff5f5;
+		}
+		.pubd-datepick-btn {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			width: 22px;
+			height: 22px;
+			padding: 0;
+			border: 1px solid #becad7;
+			border-radius: 0 3px 3px 0;
+			background: #fff;
+			color: #333;
+			cursor: pointer;
+			box-sizing: border-box;
+		}
+		.pubd-datepick-btn svg {
+			display: block;
+			width: 14px;
+			height: 14px;
+		}
+		.pubd-datepick-btn:hover {
+			background: #f0f0f0;
+		}
+		.pubd-pagefilter-quick {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 3px;
+			margin: 4px 0 2px;
+		}
+		.pubd-pagefilter-btn {
+			font-size: 12px;
+			padding: 1px 4px;
+			cursor: pointer;
+		}
+		.pubd-pagefilter-actions {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			justify-content: flex-end;
+			gap: 6px;
+			margin: 6px 0 2px;
+		}
+		.pubd-pagefilter-override {
+			display: inline-flex;
+			align-items: center;
+			gap: 4px;
+			color: #1f1f1f;
+		}
+		.pubd-pagefilter-override input {
+			margin: 0;
+		}
+		.pubd-pagefilter-option {
+			display: inline-flex;
+			align-items: flex-start;
+			gap: 2px;
+			line-height: 1.4;
+		}
+		.pubd-pagefilter-hint {
+			font-size: 11px;
+			line-height: 1.4;
+			color: #777;
+			margin: 2px 0 0;
+		}
+		.pubd-help {
+			display: inline-flex;
+			flex: 0 0 auto;
+			align-items: center;
+			justify-content: center;
+			width: 12px;
+			height: 12px;
+			margin-top: -2px;
+			padding: 0;
+			border: 1px solid #7aa7d9;
+			border-radius: 50%;
+			background: #eef6ff;
+			color: #1A4483;
+			font-size: 9px;
+			line-height: 10px;
+			cursor: pointer;
+			user-select: none;
+		}
+		.pubd-help:focus {
+			outline: 2px solid #72BBFE;
+			outline-offset: 1px;
+		}
+		#pubd-help-tip {
+			position: fixed;
+			z-index: 9001;
+			display: none;
+			max-width: 280px;
+			padding: 6px 8px;
+			border: 1px solid #979797;
+			border-radius: 4px;
+			background: #fff;
+			box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+			color: #333;
+			font-size: 11px;
+			line-height: 1.45;
+			white-space: normal;
+			pointer-events: none;
+		}
+		#pubd-datepicker {
+			position: fixed;
+			z-index: 9002;
+			display: none;
+			width: 222px;
+			padding: 6px;
+			border: 1px solid #979797;
+			border-radius: 4px;
+			background: #fff;
+			box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+			color: #1f1f1f;
+			font-size: 12px;
+			box-sizing: border-box;
+		}
+		#pubd-datepicker.show {
+			display: block;
+		}
+		.pubd-datepicker-head {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			margin-bottom: 4px;
+		}
+		.pubd-datepicker-title {
+			font-weight: bold;
+		}
+		.pubd-datepicker-nav {
+			width: 24px;
+			height: 22px;
+			padding: 0;
+			border: 1px solid #becad7;
+			border-radius: 3px;
+			background: #f5f8fb;
+			color: #1A4483;
+			cursor: pointer;
+			font-size: 14px;
+			line-height: 18px;
+		}
+		.pubd-datepicker-week,
+		.pubd-datepicker-grid {
+			display: grid;
+			grid-template-columns: repeat(7, 28px);
+			gap: 2px;
+		}
+		.pubd-datepicker-week span {
+			text-align: center;
+			color: #666;
+			line-height: 20px;
+		}
+		.pubd-datepicker-blank {
+			width: 28px;
+			height: 24px;
+		}
+		.pubd-datepicker-day {
+			width: 28px;
+			height: 24px;
+			padding: 0;
+			border: 1px solid transparent;
+			border-radius: 3px;
+			background: transparent;
+			color: #1f1f1f;
+			font-size: 12px;
+			cursor: pointer;
+			box-sizing: border-box;
+		}
+		.pubd-datepicker-day:hover {
+			border-color: #AECFF7;
+			background: #e6f2ff;
+		}
+		.pubd-datepicker-day.today {
+			border-color: #72BBFE;
+		}
+		.pubd-datepicker-day.selected {
+			border-color: #1A4483;
+			background: #1A4483;
+			color: #fff;
+		}
+		.pubd-datepicker-foot {
+			display: flex;
+			justify-content: space-between;
+			margin-top: 5px;
+		}
+		#pubd-toast {
+			position: fixed;
+			right: 24px;
+			bottom: 84px;
+			z-index: 9000;
+			padding: 6px 10px;
+			border-radius: 4px;
+			background: rgba(30, 30, 30, 0.88);
+			color: #fff;
+			font-size: 12px;
+			line-height: 1.4;
+			box-shadow: 0 3px 10px rgba(0, 0, 0, 0.25);
+			opacity: 0;
+			transform: translateY(6px);
+			transition: opacity 0.15s, transform 0.15s;
+			pointer-events: none;
+		}
+		#pubd-toast.show {
+			opacity: 1;
+			transform: translateY(0);
+		}
+		@media (max-width: 600px) {
+			#pubd-toast {
+				right: 16px;
+				bottom: 72px;
+			}
+		}
 	`);
+
+	//初始化说明角标与 Alt+点击复制作品ID
+	pubdInitHelpTip();
+	pubdInitArtworkIdCopy();
 
 	//删除以前储存的账号密码
 	let cfgVer = GM_getValue("pubd-configversion");
